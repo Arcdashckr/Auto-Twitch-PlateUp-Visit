@@ -2,7 +2,7 @@
 // @name           Auto Twitch PlateUp! Visit
 // @name:tr        Otomatik Twitch PlateUp! Ziyaret
 // @namespace      https://github.com/Arcdashckr/Auto-Twitch-PlateUp-Visit
-// @version        1.0.1
+// @version        1.1.0
 // @description    Creates button for sending "!visit" to chat when streamer playing PlateUp!
 // @description:tr Yayıncı PlateUp! oynarken sohbete "!visit" yazmak için bir buton oluşturur!
 // @author         Arcdashckr
@@ -33,6 +33,7 @@
     const GAME_NAME_SELECTOR = 'a[data-a-target="stream-game-link"] span';
     const SEND_BUTTON_SELECTOR = 'button[data-a-target="chat-send-button"]';
     const RULES_BUTTON_SELECTOR = 'button[data-test-selector="chat-rules-ok-button"]';
+    const RULES_SCROLL_SELECTOR = 'div[class*="chatRulesScrollableList"]';
     const CHAT_INPUT_SELECTOR = 'div[contenteditable="true"][role="textbox"][data-a-target="chat-input"]';
 
     // CSS Styles
@@ -76,180 +77,244 @@
         console.log(prefix + message, tagStyle, 'color:inherit', ...rest);
     }
 
-        function findRulesButton() {
-            return document.querySelector(RULES_BUTTON_SELECTOR) || null;
+    function findRulesButton() {
+        return document.querySelector(RULES_BUTTON_SELECTOR) || null;
+    }
+
+    function scrollRulesToBottom() {
+        let scrolled = false;
+        const candidates = new Set();
+
+        const scrollContainer = document.querySelector(RULES_SCROLL_SELECTOR);
+        if (scrollContainer) candidates.add(scrollContainer);
+
+        const rulesList = document.querySelector('div[data-test-selector="chat-rules-list"]');
+        let el = rulesList;
+        for (let i = 0; i < 5 && el; i++, el = el.parentElement) {
+            if (el.scrollHeight > el.clientHeight) candidates.add(el);
         }
 
-        async function isRulesPopup() {
-            return await new Promise((resolve, reject) => {
-                const storageKey = 'chat_rules_shown';
-                const isAcceptedInStorage = () => {
-                    try {
-                        const raw = localStorage.getItem(storageKey);
-                        if (!raw) return false;
-                        const obj = JSON.parse(raw);
-                        return !!obj?.[channelName];
-                    } catch (e) {
-                        log('WARN', 'Failed to parse localStorage chat_rules_shown.', e);
-                        return false;
-                    }
-                };
+        for (const target of candidates) {
+            target.scrollTop = target.scrollHeight;
+            target.dispatchEvent(new Event('scroll', { bubbles: true }));
+            scrolled = true;
+        }
 
-                let rulesButton = findRulesButton();
-                if (!rulesButton) return reject('no-popup');
+        const sentinel = rulesList?.lastElementChild || rulesList?.querySelector('li:last-child');
+        if (sentinel) {
+            sentinel.scrollIntoView({ block: 'end' });
+            scrolled = true;
+        }
 
-                if (AUTO_ACCEPT_RULES) {
+        return scrolled;
+    }
+
+    function waitForRulesButtonEnabled(button, timeout = 2000) {
+        return new Promise((resolve) => {
+            if (!button.disabled) return resolve(true);
+
+            const finish = (result) => {
+                observer.disconnect();
+                clearInterval(retryInterval);
+                clearTimeout(timer);
+                resolve(result);
+            };
+
+            const observer = new MutationObserver(() => {
+                if (!button.disabled) finish(true);
+            });
+            observer.observe(button, { attributes: true, attributeFilter: ['disabled'] });
+
+            const retryInterval = setInterval(() => {
+                if (!button.disabled) return finish(true);
+                scrollRulesToBottom();
+            }, 150);
+
+            const timer = setTimeout(() => finish(!button.disabled), timeout);
+        });
+    }
+
+    async function isRulesPopup() {
+        return await new Promise((resolve, reject) => {
+            const storageKey = 'chat_rules_shown';
+            const isAcceptedInStorage = () => {
+                try {
+                    const raw = localStorage.getItem(storageKey);
+                    if (!raw) return false;
+                    const obj = JSON.parse(raw);
+                    return !!obj?.[channelName];
+                } catch (e) {
+                    log('WARN', 'Failed to parse localStorage chat_rules_shown.', e);
+                    return false;
+                }
+            };
+
+            let rulesButton = findRulesButton();
+            if (!rulesButton) return reject('no-popup');
+
+            let storageInterval = null;
+
+            const finishResolve = () => {
+                if (storageInterval) clearInterval(storageInterval);
+                observer.disconnect();
+                log('CHAT', `Chat rules accepted for ${channelName} by user (manually).`);
+                resolve();
+                return;
+            };
+
+            const finishReject = () => {
+                if (storageInterval) clearInterval(storageInterval);
+                observer.disconnect();
+                log('CHAT', 'Chat rules popup closed without acceptance.');
+                reject('closed-without-accept');
+                return;
+            };
+
+            const observer = new MutationObserver(() => {
+                const rulesButton = findRulesButton();
+                if (!rulesButton) {
+                    // Popup removed; check if localStorage shows acceptance
+                    if (isAcceptedInStorage()) finishResolve();
+                    else finishReject();
+                    return;
+                }
+            });
+
+            observer.observe(document.body, { childList: true, subtree: true });
+
+            // Also poll localStorage for acceptance (some flows update storage before DOM changes)
+            storageInterval = setInterval(() => {
+                if (isAcceptedInStorage()) {
+                    finishResolve();
+                    return;
+                }
+            }, 300);
+
+            if (AUTO_ACCEPT_RULES) {
+                (async () => {
                     try {
-                        rulesButton.click();
-                        log('CHAT', 'Chat rules accepted (automatically).');
-                        setTimeout(() => resolve(), 500);
-                        return;
+                        if (rulesButton.disabled) {
+                            scrollRulesToBottom();
+                            await waitForRulesButtonEnabled(rulesButton, 2000);
+                        }
+                        if (!rulesButton.disabled) {
+                            rulesButton.click();
+                            if (storageInterval) clearInterval(storageInterval);
+                            observer.disconnect();
+                            log('CHAT', 'Chat rules accepted (automatically).');
+                            setTimeout(() => resolve(), 500);
+                            return;
+                        }
+                        log('WARN', 'Chat rules button remained disabled after scrolling.');
                     } catch (e) {
                         log('WARN', 'Auto-accept click failed.', e);
                     }
+                })();
+            }
+        });
+    }
+
+    // Wait for rules popup to appear after focus, but only using the RULES_BUTTON_SELECTOR
+    function waitForRulesPopupAppearance(timeout = 2000) {
+        return new Promise((resolve, reject) => {
+            const existing = findRulesButton();
+            if (existing) return resolve(existing);
+
+            const observer = new MutationObserver(() => {
+                const found = findRulesButton();
+                if (found) {
+                    observer.disconnect();
+                    resolve(found);
                 }
-
-                let storageInterval = null;
-
-                const finishResolve = () => {
-                    if (storageInterval) clearInterval(storageInterval);
-                    observer.disconnect();
-                    log('CHAT', `Chat rules accepted for ${channelName} by user (manually).`);
-                    resolve();
-                    return;
-                };
-
-                const finishReject = () => {
-                    if (storageInterval) clearInterval(storageInterval);
-                    observer.disconnect();
-                    log('CHAT', 'Chat rules popup closed without acceptance.');
-                    reject('closed-without-accept');
-                    return;
-                };
-
-                const observer = new MutationObserver(() => {
-                    const rulesButton = findRulesButton();
-                    if (!rulesButton) {
-                        // Popup removed; check if localStorage shows acceptance
-                        if (isAcceptedInStorage()) finishResolve();
-                        else finishReject();
-                        return;
-                    }
-                });
-
-                observer.observe(document.body, { childList: true, subtree: true });
-
-                // Also poll localStorage for acceptance (some flows update storage before DOM changes)
-                storageInterval = setInterval(() => {
-                    if (isAcceptedInStorage()) {
-                        finishResolve();
-                        return;
-                    }
-                }, 300);
             });
-        }
 
-        // Wait for rules popup to appear after focus, but only using the RULES_BUTTON_SELECTOR
-        function waitForRulesPopupAppearance(timeout = 2000) {
-            return new Promise((resolve, reject) => {
-                const existing = findRulesButton();
-                if (existing) return resolve(existing);
+            observer.observe(document.body, { childList: true, subtree: true });
 
-                const observer = new MutationObserver(() => {
-                    const found = findRulesButton();
-                    if (found) {
-                        observer.disconnect();
-                        resolve(found);
-                    }
-                });
+            const to = setTimeout(() => {
+                observer.disconnect();
+                reject('timeout');
+            }, timeout);
+        });
+    }
 
-                observer.observe(document.body, { childList: true, subtree: true });
-
-                const to = setTimeout(() => {
-                    observer.disconnect();
-                    reject('timeout');
-                }, timeout);
-            });
-        }
-
-        // SlateJS Clipboard Injection
-        async function simulatePaste(element, value, button) {
-            let originalClipboard = '';
-            const storeClipboard = async () => {
-                // Store old clipboard data
-                try {
-                    if (navigator.clipboard && navigator.clipboard.readText) { originalClipboard = await navigator.clipboard.readText(); }
-                } catch (e) {
-                    log('WARN', 'Clipboard read failed, continuing with overwrite.', e);
-                }
-            };
-            const writeClipboard = async (action) => {
-                try {
-                    if (action === 'write') {
-                        // Place value onto clipboard (if permissions allow)
-                        if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(value); }
-                    } else if (action === 'restore') {
-                        // Restore clipboard
-                        if (originalClipboard && navigator.clipboard && navigator.clipboard.writeText) { setTimeout(() => { navigator.clipboard.writeText(originalClipboard); }, 100); }
-                    };
-                } catch (e) {
-                    log('WARN', `Clipboard ${action} failed.`, e);
-                    return
-                }
-            };
-            const pasteClipboard = () => {
-                try {
-                    // Create a real paste event
-                    const pasteEvent = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: new DataTransfer() });
-                    pasteEvent.clipboardData.setData('text/plain', value);
-                    element.dispatchEvent(pasteEvent);
-                    // Sometimes execCommand is still needed for full compatibility
-                    try { document.execCommand('paste'); } catch (e) {}
-                } catch (e) {
-                    log('WARN', 'Simulated paste event failed.', e);
-                }
-            };
-            const sendPastedText = async () => {
-                await storeClipboard();
-                await writeClipboard('write');
-                pasteClipboard();
-                await writeClipboard('restore');
-                // Wait for paste and UI update
-                await new Promise(res => setTimeout(res, 500));
-                if (element.innerText.trim() === value) {
-                    if (button) { button.click(); log('CHAT', '!visit message sended.'); return}
-                }
-                return
-            };
-
-            // Focus first, then watch for rules popup appearing as a result of focus.
-            element.focus();
-
+    // SlateJS Clipboard Injection
+    async function simulatePaste(element, value, button) {
+        let originalClipboard = '';
+        const storeClipboard = async () => {
+            // Store old clipboard data
             try {
-                // Wait shortly to see if rules popup appears. If not, proceed to paste.
-                await waitForRulesPopupAppearance(2000);
-                // If we get here, popup appeared
-                log('CHAT', 'Chat rules popup detected after focus. Waiting for acceptance...');
-                await isRulesPopup();
-                // If accepted, focus back and paste
-                element.focus();
-                await sendPastedText();
+                if (navigator.clipboard && navigator.clipboard.readText) { originalClipboard = await navigator.clipboard.readText(); }
             } catch (e) {
-                // If no popup appeared within timeout, or popup wasn't accepted, act accordingly.
-                if (e === 'timeout' || e === 'no-popup') {
-                    // No popup -> proceed to paste
-                    await sendPastedText();
-                    return;
-                }
-                if (e === 'closed-without-accept') {
-                    // Popup closed without acceptance -> do nothing
-                    return;
-                }
-                // Unexpected error: do nothing but log
-                log('WARN', 'Unexpected error while handling chat rules popup.', e);
+                log('WARN', 'Clipboard read failed, continuing with overwrite.', e);
+            }
+        };
+        const writeClipboard = async (action) => {
+            try {
+                if (action === 'write') {
+                    // Place value onto clipboard (if permissions allow)
+                    if (navigator.clipboard && navigator.clipboard.writeText) { await navigator.clipboard.writeText(value); }
+                } else if (action === 'restore') {
+                    // Restore clipboard
+                    if (originalClipboard && navigator.clipboard && navigator.clipboard.writeText) { setTimeout(() => { navigator.clipboard.writeText(originalClipboard); }, 100); }
+                };
+            } catch (e) {
+                log('WARN', `Clipboard ${action} failed.`, e);
+                return
+            }
+        };
+        const pasteClipboard = () => {
+            try {
+                // Create a real paste event
+                const pasteEvent = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: new DataTransfer() });
+                pasteEvent.clipboardData.setData('text/plain', value);
+                element.dispatchEvent(pasteEvent);
+                // Sometimes execCommand is still needed for full compatibility
+                try { document.execCommand('paste'); } catch (e) { }
+            } catch (e) {
+                log('WARN', 'Simulated paste event failed.', e);
+            }
+        };
+        const sendPastedText = async () => {
+            await storeClipboard();
+            await writeClipboard('write');
+            pasteClipboard();
+            await writeClipboard('restore');
+            // Wait for paste and UI update
+            await new Promise(res => setTimeout(res, 500));
+            if (element.innerText.trim() === value) {
+                if (button) { button.click(); log('CHAT', '!visit message sended.'); return }
+            }
+            return
+        };
+
+        // Focus first, then watch for rules popup appearing as a result of focus.
+        element.focus();
+
+        try {
+            // Wait shortly to see if rules popup appears. If not, proceed to paste.
+            await waitForRulesPopupAppearance(2000);
+            // If we get here, popup appeared
+            log('CHAT', 'Chat rules popup detected after focus. Waiting for acceptance...');
+            await isRulesPopup();
+            // If accepted, focus back and paste
+            element.focus();
+            await sendPastedText();
+        } catch (e) {
+            // If no popup appeared within timeout, or popup wasn't accepted, act accordingly.
+            if (e === 'timeout' || e === 'no-popup') {
+                // No popup -> proceed to paste
+                await sendPastedText();
                 return;
             }
+            if (e === 'closed-without-accept') {
+                // Popup closed without acceptance -> do nothing
+                return;
+            }
+            // Unexpected error: do nothing but log
+            log('WARN', 'Unexpected error while handling chat rules popup.', e);
+            return;
         }
+    }
 
     function findEnabledChatInput() {
         let inp = Array.from(document.querySelectorAll(CHAT_INPUT_SELECTOR)).find(el =>
@@ -302,10 +367,10 @@
             log('DEBUG', 'Button not found, injecting.')
             try {
                 document.head.appendChild(plateup_visit_button_styles)
-                const chatButtonsRightContainer = document.querySelector('.chat-input__buttons-container > div > div:has(button[data-a-target="chat-send-button"])')
+                const chatSettingsButtonContainer = document.querySelector('div:has(>button[data-a-target="chat-settings"])')
                 const plateupVisitButton = document.createElement('div')
                 plateupVisitButton.classList.add('plateup-visit-button')
-                chatButtonsRightContainer.insertAdjacentElement('beforebegin', plateupVisitButton)
+                chatSettingsButtonContainer.insertAdjacentElement('beforebegin', plateupVisitButton)
                 const childDiv = document.createElement('div')
                 plateupVisitButton.append(childDiv)
                 const childButton = document.createElement('button')
